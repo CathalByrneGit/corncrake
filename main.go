@@ -1,188 +1,105 @@
-// Corncrake Submission REST API
-// Central Statistics Office, Ireland
+// Corncrake receives statutory returns over HTTP, checks them and stores them.
 //
-// Open source — MIT Licence
-// Repository: https://github.com/CathalByrneGit/corncrake
-//
-// Modelled on Revenue Ireland's PAYE Modernisation REST API architecture.
-// Built with: chi (router), golang-jwt (auth), google/uuid (idempotency keys)
-// Logging: log/slog (stdlib, no external dep)
+// Independent open-source project, MIT licence. Not affiliated with any agency.
 package main
 
 import (
-	"crypto/rsa"
-	"crypto/x509"
-	"encoding/pem"
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
 	"time"
 
-	"github.com/go-chi/chi/v5"
-	chimiddleware "github.com/go-chi/chi/v5/middleware"
+	"github.com/CathalByrneGit/corncrake-sdk/tenant"
+	_ "github.com/CathalByrneGit/corncrake-sdk/tenants/all"
 
-	"github.com/CathalByrneGit/corncrake/internal/handlers"
-	"github.com/CathalByrneGit/corncrake/internal/middleware"
-	"github.com/CathalByrneGit/corncrake/internal/services"
-	_ "github.com/CathalByrneGit/corncrake/internal/tenants/ehecs"
+	"github.com/CathalByrneGit/corncrake/internal/api"
+	"github.com/CathalByrneGit/corncrake/internal/auth"
+	"github.com/CathalByrneGit/corncrake/internal/store"
+	"github.com/CathalByrneGit/corncrake/internal/web"
 )
 
 func main() {
-	// Structured JSON logging in production; text in development
-	logLevel := slog.LevelInfo
+	level := slog.LevelInfo
 	if os.Getenv("LOG_LEVEL") == "debug" {
-		logLevel = slog.LevelDebug
+		level = slog.LevelDebug
 	}
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
-	slog.SetDefault(logger)
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level})))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Getenv); err != nil {
+		slog.Error("stopped", "err", err)
+		os.Exit(1)
+	}
+}
 
-	port := envOrDefault("PORT", "3000")
+// configure reads the settings. Anything but APP_ENV=development is treated as
+// production, so a forgotten setting fails closed.
+func configure(ctx context.Context, env func(string) string) (api.Config, error) {
+	var c api.Config
+	dev := env("APP_ENV") == "development"
+	var err error
+	if c.Keys, err = auth.LoadKeys(env("JWT_PUBLIC_KEY"), env("JWT_SECRET"), dev); err != nil {
+		return c, err
+	}
+	if c.Proxies, err = web.ParseProxies(env("TRUSTED_PROXIES")); err != nil {
+		return c, fmt.Errorf("TRUSTED_PROXIES: %w", err)
+	}
+	c.RequireHTTPS = !dev
+	if v := env("MAX_BODY_MB"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return c, errors.New("MAX_BODY_MB must be a whole number, 1 or more")
+		}
+		c.MaxBody = int64(n) << 20
+	}
+	driver := env("DB_DRIVER")
+	if driver == "" && dev {
+		driver = "memory"
+	}
+	if !dev && (driver == "" || driver == "memory") {
+		return c, errors.New("set DB_DRIVER to postgres or sqlserver: the memory store loses every return on restart (APP_ENV=development allows it)")
+	}
+	start, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if c.Store, err = store.Open(start, driver, env("DATABASE_URL")); err != nil {
+		return c, err
+	}
+	if dev {
+		slog.Warn("development mode: HTTP allowed and, unless JWT_SECRET is set, tokens signed with a public secret")
+	}
+	return c, nil
+}
 
-	// JWT verification: prefer RS256 (JWT_PUBLIC_KEY), fall back to HS256 (JWT_SECRET)
-	authCfg := buildAuthConfig()
-	revStore := middleware.NewRevocationStore()
-	authCfg.Revocation = revStore
-
-	// Rate limiter: 60 req/min per IP (1 token/s) with burst of 30
-	rl := middleware.NewRateLimiter(1.0, 30)
-
-	// Select store backend from DB_DRIVER env var: memory | postgres | sqlserver
-	store, err := services.NewStore(services.DBConfigFromEnv())
+func run(ctx context.Context, env func(string) string) error {
+	c, err := configure(ctx, env)
 	if err != nil {
-		slog.Error("failed to initialise store", "err", err)
-		os.Exit(1)
+		return err
 	}
-	subH := &handlers.SubmissionHandler{Store: store}
-
-	r := chi.NewRouter()
-
-	// ── Global middleware ──────────────────────────────────────────────────
-	r.Use(chimiddleware.RequestID)
-	r.Use(chimiddleware.RealIP)
-	r.Use(requestLogger)
-	r.Use(chimiddleware.Recoverer)
-	r.Use(chimiddleware.Timeout(30 * time.Second))
-	r.Use(securityHeaders)
-	r.Use(enforceHTTPS)
-
-	// ── Unauthenticated ────────────────────────────────────────────────────
-	r.Get("/corncrake/v1/health", handlers.Health)
-
-	// ── Authenticated routes ───────────────────────────────────────────────
-	r.Group(func(r chi.Router) {
-		r.Use(rl.Limit())
-		r.Use(middleware.Authenticate(authCfg))
-
-		// Submission endpoints
-		// Path: /{tenantID}/{holdingNumber}/{taxYear}/{quarter}/{runRef}/{subId}
-		const subBase = "/corncrake/v1/{tenantID}/submissions/{holdingNumber}/{taxYear}/{quarter}/{runReference}"
-
-		r.With(middleware.RequireSoftwareParams).Post(
-			subBase+"/{submissionId}", subH.Create)
-		r.With(middleware.RequireSoftwareParams).Get(
-			subBase+"/{submissionId}", subH.GetSubmission)
-		r.With(middleware.RequireSoftwareParams).Get(
-			subBase, subH.GetRun)
-		r.Get("/corncrake/v1/{tenantID}/submissions/{holdingNumber}", subH.ListSubmissions)
-
-		// Lookup endpoints — tenant-scoped; periods is survey-agnostic date math
-		r.Get("/corncrake/v1/{tenantID}/lookups/periods/{holdingNumber}", handlers.GetPeriods)
-		r.Get("/corncrake/v1/{tenantID}/lookups/{lookupName}", handlers.GetLookup)
-	})
-
-	// ── 404 handler ────────────────────────────────────────────────────────
-	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
-		handlers.JSONError(w, http.StatusNotFound, "NOT_FOUND",
-			fmt.Sprintf("No route found for %s %s", r.Method, r.URL.Path))
-	})
-
-	addr := ":" + port
-	slog.Info("Corncrake API starting",
-		"addr", addr,
-		"env", envOrDefault("APP_ENV", "development"),
-	)
-	if err := http.ListenAndServe(addr, r); err != nil {
-		slog.Error("Server failed", "err", err)
-		os.Exit(1)
+	defer c.Store.Close()
+	port := env("PORT")
+	if port == "" {
+		port = "3000"
 	}
-}
-
-// buildAuthConfig loads JWT verification config from environment variables.
-// JWT_PUBLIC_KEY (PEM-encoded RSA public key) enables RS256.
-// Falls back to HS256 with JWT_SECRET when JWT_PUBLIC_KEY is absent.
-func buildAuthConfig() middleware.AuthConfig {
-	if pubKeyPEM := os.Getenv("JWT_PUBLIC_KEY"); pubKeyPEM != "" {
-		block, _ := pem.Decode([]byte(pubKeyPEM))
-		if block == nil {
-			slog.Error("JWT_PUBLIC_KEY: failed to decode PEM block")
-			os.Exit(1)
-		}
-		pub, err := x509.ParsePKIXPublicKey(block.Bytes)
-		if err != nil {
-			slog.Error("JWT_PUBLIC_KEY: failed to parse key", "err", err)
-			os.Exit(1)
-		}
-		rsaPub, ok := pub.(*rsa.PublicKey)
-		if !ok {
-			slog.Error("JWT_PUBLIC_KEY: key is not RSA")
-			os.Exit(1)
-		}
-		slog.Info("JWT verification mode: RS256")
-		return middleware.AuthConfig{RSAPublicKey: rsaPub}
+	srv := &http.Server{
+		Addr: ":" + port, Handler: api.New(c),
+		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, WriteTimeout: time.Minute, IdleTimeout: 2 * time.Minute,
 	}
-	slog.Warn("JWT verification mode: HS256 — set JWT_PUBLIC_KEY for RS256 in production")
-	return middleware.AuthConfig{
-		HMACSecret: []byte(envOrDefault("JWT_SECRET", "ehecs-dev-secret-replace-in-production")),
+	failed := make(chan error, 1)
+	go func() { failed <- srv.ListenAndServe() }()
+	slog.Info("listening", "addr", srv.Addr, "tenants", tenant.List())
+	select {
+	case err := <-failed:
+		return err
+	case <-ctx.Done():
+		// Let returns that are being received finish.
+		done, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return srv.Shutdown(done)
 	}
-}
-
-// enforceHTTPS rejects plain HTTP in production by inspecting X-Forwarded-Proto,
-// which the load balancer sets before forwarding to this service.
-func enforceHTTPS(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if os.Getenv("APP_ENV") == "production" {
-			if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" && proto != "https" {
-				http.Error(w,
-					`{"status":400,"errors":[{"code":"HTTPS_REQUIRED","message":"This API requires HTTPS."}]}`,
-					http.StatusBadRequest)
-				return
-			}
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-// requestLogger is a minimal structured request logger using slog.
-func requestLogger(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ww := chimiddleware.NewWrapResponseWriter(w, r.ProtoMajor)
-		start := time.Now()
-		next.ServeHTTP(ww, r)
-		slog.Info("request",
-			"method", r.Method,
-			"path", r.URL.Path,
-			"status", ww.Status(),
-			"bytes", ww.BytesWritten(),
-			"latency", time.Since(start).String(),
-			"reqId", chimiddleware.GetReqID(r.Context()),
-		)
-	})
-}
-
-// securityHeaders adds minimal security headers.
-func securityHeaders(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		next.ServeHTTP(w, r)
-	})
-}
-
-func envOrDefault(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return def
 }

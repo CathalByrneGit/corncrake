@@ -1,68 +1,56 @@
 name: CI
-
 on:
   push:
-    branches: [main, develop]
-  pull_request:
     branches: [main]
-
+  pull_request:
+permissions:
+  contents: read
 jobs:
   test:
-    name: Test (Go ${{ matrix.go-version }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        go-version: ["1.22", "1.23", "1.24"]
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: ${{ matrix.go-version }}
-          cache: true
-
-      - name: Download dependencies
-        run: go mod download
-
-      - name: Vet
-        run: go vet ./...
-
-      - name: Test with coverage
-        run: go test -race -coverprofile=coverage.out ./...
-
-      - name: Upload coverage
-        uses: codecov/codecov-action@v4
-        if: matrix.go-version == '1.22'
-        with:
-          files: coverage.out
-          token: ${{ secrets.CODECOV_TOKEN }}
-
-  build:
-    name: Build binary
-    runs-on: ubuntu-latest
-    needs: test
+        go-version: ["1.22", "stable"]
+    services:
+      postgres:
+        image: postgres:16
+        env: {POSTGRES_PASSWORD: test}
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
-          cache: true
-      - name: Build
-        run: go build -ldflags="-s -w" -o corncrake .
-      - name: Upload binary
-        uses: actions/upload-artifact@v4
+          go-version: ${{ matrix.go-version }}
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test -race ./...
+      - name: Same tests on PostgreSQL
+        run: go test -race -tags postgres ./internal/...
+        env:
+          TEST_DB_DRIVER: postgres
+          TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/postgres?sslmode=disable
+  sqlserver:
+    runs-on: ubuntu-latest
+    services:
+      mssql:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env: {ACCEPT_EULA: "Y", MSSQL_SA_PASSWORD: "Test-passw0rd"}
+        ports: ["1433:1433"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
         with:
-          name: corncrake-linux-amd64
-          path: corncrake
-
-  validate-openapi:
-    name: Validate OpenAPI spec
+          go-version: stable
+      - name: Wait for SQL Server
+        run: for i in $(seq 60); do docker logs "${{ job.services.mssql.id }}" 2>&1 | grep -q "Recovery is complete" && exit 0; sleep 2; done; exit 1
+      - name: Same tests on SQL Server
+        run: go test -race -tags sqlserver ./internal/...
+        env:
+          TEST_DB_DRIVER: sqlserver
+          TEST_DATABASE_URL: sqlserver://sa:Test-passw0rd@localhost:1433?database=master&encrypt=disable
+  openapi:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Redocly CLI
-        run: npm install -g @redocly/cli@latest
-      - name: Validate OpenAPI spec
-        run: redocly lint docs/openapi.yaml
+      - run: npx -y @redocly/cli@1 lint docs/openapi.yaml
