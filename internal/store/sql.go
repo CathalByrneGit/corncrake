@@ -113,11 +113,24 @@ func (s *SQL) setup(ctx context.Context) error {
 	if s.sqlserver {
 		ddl = sqlserverDDL
 	}
-	if _, err := s.db.ExecContext(ctx, ddl); err != nil {
+	// The statements skip what exists, but two servers starting together on an
+	// empty database can both find nothing there. The loser simply tries again.
+	var err error
+	for try := 0; try < 5; try++ {
+		if _, err = s.db.ExecContext(ctx, ddl); err == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(try+1) * 200 * time.Millisecond):
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("creating tables: %w", err)
 	}
 	var old int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'submissions'`).Scan(&old)
+	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'submissions'`).Scan(&old)
 	if err == nil && old > 0 {
 		slog.Warn("this database has a submissions table from an earlier version: it holds per-employee data, is no longer used, and has not been changed")
 	}

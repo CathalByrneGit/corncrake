@@ -49,3 +49,25 @@ func TestConcurrentCreate(t *testing.T) {
 		t.Errorf("created %d, repeats %d, conflicts %d", created, repeats, conflicts)
 	}
 }
+
+// Several servers may start at once on an empty database.
+func TestConcurrentStart(t *testing.T) {
+	u := os.Getenv("TEST_DATABASE_URL")
+	if u == "" {
+		t.Skip("needs a database")
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s, err := Open(context.Background(), os.Getenv("TEST_DB_DRIVER"), u)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			s.Close()
+		}()
+	}
+	wg.Wait()
+}
