@@ -14,7 +14,7 @@ require (
 //   go build -tags postgres       → PostgreSQL via lib/pq
 //   go build -tags sqlserver      → SQL Server via go-mssqldb
 require (
-	github.com/CathalByrneGit/corncrake-sdk v0.2.0
+	github.com/CathalByrneGit/corncrake-sdk v0.1.1-0.20270101031122-1c5732eb7313
 	github.com/golang-sql/civil v0.0.0-20220223132316-b832511892a9 // indirect; sqlserver
 	github.com/golang-sql/sqlexp v0.1.0 // indirect; sqlserver
 	github.com/lib/pq v1.10.9 // postgres
